@@ -428,8 +428,8 @@ from reklam_mcp_module.models import (
 
 # MCP app for Turkish legal databases with explicit capabilities
 app = FastMCP(
-    name="Yargı MCP Server",
-    version="0.1.6"
+    name="JurisAtlas Türkiye (tr-legal-mcp)",
+    version="2.0.0"
 )
 
 # --- Health Check Functions (using individual clients) ---
@@ -4309,6 +4309,123 @@ async def get_aihm_document(
     except Exception as e:
         logger.exception("get_aihm_document error: %s", e)
         return {"itemid": itemid, "error_message": f"Error: {str(e)}"}
+
+
+# --- Native Turkish Legal Research Prompts (JurisAtlas v2.0) ---
+
+@app.prompt(
+    name="turk_hukuku_ictihat_ve_mevzuat_arastirmasi",
+    description=(
+        "Türk hukukunda mevzuat ve 3 kademeli yargı içtihadı (İlk Derece, İstinaf BAM/BİM, "
+        "Yargıtay/Danıştay/AYM) için yapılandırılmış, kaynak doğrulamalı hukuki araştırma şablonu."
+    ),
+)
+def turk_hukuku_ictihat_ve_mevzuat_arastirmasi(
+    hukuki_sorun: str = Field(
+        ...,
+        description="Araştırılacak hukuki mesele (ör. '6098 sayılı TBK m. 344 kira tespit davası')",
+    ),
+    mahkeme_duzeyi: str = Field(
+        "tumu",
+        description="Hedef yargı düzeyi: 'ilk_derece', 'istinaf', 'yuksek_yargi' veya 'tumu'.",
+    ),
+) -> str:
+    """Structured Turkish statutory and multi-tier case law research workflow."""
+    return (
+        f"Aşağıdaki Türk hukuku meselesi için salt okunur resmî kaynaklar üzerinden kapsamlı bir araştırma yap:\n\n"
+        f"- **Hukuki Mesele:** {hukuki_sorun}\n"
+        f"- **Hedef Yargı Düzeyi:** {mahkeme_duzeyi}\n\n"
+        f"İzlenecek adımlar:\n"
+        f"1. **Mevzuat Taraması:** `mevzuat_ara`, `mevzuat_madde_agaci` ve `mevzuat_madde_getir` araçlarıyla yürürlükteki ilgili kanun/yönetmelik maddelerini doğrudan UYAP Mevzuat üzerinden getir. Gerekirse `resmi_gazete_ara` ile güncel değişiklikleri kontrol et.\n"
+        f"2. **3 Kademeli İçtihat Taraması:** `ictihat_ara` / `search_bedesten_unified` (Yargıtay, Danıştay, BAM İstinaf, Yerel Mahkeme), `search_emsal_detailed_decisions` (UYAP Emsal) ve temel hak boyutu varsa `search_anayasa_unified` (AYM Norm Denetimi / Bireysel Başvuru) araçlarını çalıştır.\n"
+        f"3. **Tam Metin İncelemesi:** En isabetli 3–5 kararın metnini `ictihat_getir` veya `get_bedesten_document_markdown` ile oku; karar içindeki atıfları gerekirse `karar_atif_zinciri` ile takip et.\n"
+        f"4. **Dürüst Atıf Kuralı:** Araç çıktısında doğrulanmamış hiçbir esas/karar numarası veya kanun maddesi üretme. Her atfı mahkeme, daire, esas/karar numarası, tarih ve ilgili madde numarasıyla özetle.\n"
+        f"5. **Yasal Uyarı:** Yanıtın sonunda bunun bir hukuki araştırma yardımı olduğunu ve bir avukatın bağımsız incelemesinin yerini almayacağını belirt."
+    )
+
+
+@app.prompt(
+    name="dilekce_atif_dogrulama",
+    description=(
+        "Dilekçe, sözleşme veya hukuki mütalaa taslağındaki tüm Türk mevzuatı ve Yargıtay/Danıştay/AYM "
+        "içtihat atıflarını resmî veritabanlarında kontrol ederek doğrulama tablosu oluşturur."
+    ),
+)
+def dilekce_atif_dogrulama(
+    dilekce_metni: str = Field(
+        ...,
+        description="Atıfları kontrol edilecek dilekçe, mütalaa veya hukuki metin taslağı.",
+    ),
+) -> str:
+    """Verify every Turkish statute and court citation in a legal draft."""
+    return (
+        "Aşağıdaki hukuki taslaktaki TÜM kanun, yönetmelik, tebliğ ve yargı kararı (Yargıtay, Danıştay, "
+        "AYM, BAM, Uyuşmazlık, Sayıştay, AİHM veya düzenleyici kurul) atıflarını tek tek çıkar ve doğrula:\n\n"
+        f"---\n{dilekce_metni}\n---\n\n"
+        "İzlenecek doğrulama protokolü:\n"
+        "1. Her kanun/madde atfını `mevzuat_ara` + `mevzuat_madde_agaci` + `mevzuat_madde_getir` ile kontrol et.\n"
+        "2. Her mahkeme kararı atfını ilgili resmî araçla (`ictihat_ara`, `search_bedesten_unified`, `search_anayasa_unified`, `search_emsal_detailed_decisions`, `search_uyusmazlik_decisions`, `search_sayistay_unified`, `aihm_ictihat_ara`) sorgula.\n"
+        "3. Sonuçları şu sütunlarla bir tablo halinde sun: **Atıf | Tür | Durum (`DOĞRULANDI` / `KISMİ EŞLEŞME` / `DOĞRULANAMADI`) | Resmî Kaynak Özeti & Notlar**.\n"
+        "4. Doğrulanamayan veya mülga/değişmiş maddeleri açıkça uyar; asla tahminle karar numarası tamamlama."
+    )
+
+
+@app.prompt(
+    name="turk_yargi_hiyerarsisi_haritasi",
+    description=(
+        "Uyuşmazlık türüne göre Türkiye'nin 3 kademeli yargı örgütünü (İlk Derece, İstinaf, Yüksek Yargı) "
+        "ve ilgili tr-legal-mcp araçlarını haritalandırır."
+    ),
+)
+def turk_yargi_hiyerarsisi_haritasi(
+    uyusmazlik_turu: str = Field(
+        "hukuk",
+        description="Uyuşmazlık kolu: 'hukuk', 'ceza', 'idari', 'vergi', 'anayasa' veya 'is_ticaret'.",
+    ),
+) -> str:
+    """Map Türkiye's 3-tier court hierarchy and appeal path."""
+    return (
+        f"**{uyusmazlik_turu}** uyuşmazlık kolu için Türkiye'nin 3 kademeli yargı hiyerarşisini ve kanun yolu "
+        "akışını açıkla:\n\n"
+        "1. **1. Kademe — İlk Derece Mahkemeleri:** Görevli mahkemeler (Asliye/Sulh Hukuk, Asliye Ticaret, İş, "
+        "Aile, Tüketici, İcra, Asliye/Ağır Ceza, İdare ve Vergi Mahkemeleri) — UYAP Emsal (`search_emsal_detailed_decisions`) "
+        "ve Bedesten (`ictihat_ara`).\n"
+        "2. **2. Kademe — İstinaf (Bölge Mahkemeleri):** Bölge Adliye Mahkemeleri (BAM) ve Bölge İdare Mahkemeleri (BİM) "
+        "— Bedesten (`search_bedesten_unified` / `ictihat_ara`).\n"
+        "3. **3. Kademe — Yüksek Yargı & Anayasal/Uluslararası Denetim:** Yargıtay (Daireler & HGK/CGK), Danıştay "
+        "(Daireler & İDDK/VDDK), Uyuşmazlık Mahkemesi, Sayıştay, Anayasa Mahkemesi (Norm & Bireysel Başvuru) ve AİHM (HUDOC).\n"
+        "4. İlgili kanun yoluna ilişkin yürürlükteki usul kanunu maddelerini (HMK, CMK, İYUK, 6216 sayılı Kanun) "
+        "`mevzuat_ara` ile doğrulayarak özetle."
+    )
+
+
+@app.prompt(
+    name="duzenleyici_kurum_uyum_kontrolu",
+    description=(
+        "KVKK, Rekabet Kurumu, BDDK, SPK, EPDK, BTK, KİK, GİB, Reklam Kurulu ve Sigorta Tahkim gibi "
+        "13 Türk düzenleyici kurum kararlarını ve ilgili mevzuatı tarayan uyum analizi şablonu."
+    ),
+)
+def duzenleyici_kurum_uyum_kontrolu(
+    konu: str = Field(..., description="Uyum kontrolü yapılacak konu (ör. 'KVKK yurt dışına veri aktarımı ve açık rıza')."),
+    kurumlar: str = Field(
+        "KVKK, Rekabet, BDDK, SPK, BTK, EPDK, GİB, KİK, Reklam Kurulu",
+        description="Odaklanılacak düzenleyici kurumlar.",
+    ),
+) -> str:
+    """Cross-check Turkish regulatory board decisions and statutory compliance."""
+    return (
+        f"Aşağıdaki konuda Türk düzenleyici kurum içtihatları ve yürürlükteki mevzuat açısından uyum araştırması yap:\n\n"
+        f"- **Konu:** {konu}\n"
+        f"- **Öncelikli Kurumlar:** {kurumlar}\n\n"
+        "Adımlar:\n"
+        "1. İlgili düzenleyici kurum araçlarını çalıştır (`search_kvkk_decisions`, `search_rekabet_kurumu_decisions`, "
+        "`search_bddk_decisions`, `search_spk_decisions`, `search_btk_decisions`, `search_epdk_decisions`, "
+        "`search_gib_ozelge`, `search_kik_v2_decisions`, `search_reklam_bulten_ici`, `search_sigorta_tahkim_decisions`, "
+        "`search_kdk_decisions`, `search_tbb_decisions`, `search_hsk_decisions`).\n"
+        "2. Bağlantılı kanun/yönetmelik/tebliğ maddelerini `mevzuat_ara` ve `resmi_gazete_ara` ile teyit et.\n"
+        "3. Uyum yükümlülüklerini, olası idari para cezası/yaptırım risklerini ve emsal kurul kararlarını tarih ve karar numarasıyla özetle."
+    )
 
 
 def main():

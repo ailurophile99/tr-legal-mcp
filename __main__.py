@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Entry point for yargi-mcp package."""
+"""Entry point for tr-legal-mcp (JurisAtlas Türkiye) package."""
 
 from mcp_server_main import main
 

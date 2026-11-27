@@ -9,9 +9,20 @@ import os
 import re
 import io
 import math
+import ssl
 from urllib.parse import urljoin, urlparse, parse_qs
 from markitdown import MarkItDown
 from pydantic import HttpUrl
+
+try:
+    import truststore as _truststore
+except Exception:
+    _truststore = None
+
+try:
+    from ddgs import DDGS as _DDGS
+except Exception:
+    _DDGS = None
 
 from .models import (
     KvkkSearchRequest,
@@ -36,17 +47,26 @@ class KvkkApiClient:
     BRAVE_API_URL = "https://api.search.brave.com/res/v1/web/search"
     KVKK_BASE_URL = "https://www.kvkk.gov.tr"
     DOCUMENT_MARKDOWN_CHUNK_SIZE = 5000  # Character limit per page
-    
+    DDGS_BACKENDS = ("yahoo", "bing", "duckduckgo")
+
+    @staticmethod
+    def _build_ssl_verify():
+        """Use OS trust store when available so kvkk.gov.tr intermediate chains verify cleanly."""
+        if _truststore is not None:
+            try:
+                return _truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            except Exception as e:
+                logger.debug(f"Could not initialize truststore SSLContext, falling back to default CA bundle: {e}")
+        return True
+
     def __init__(self, request_timeout: float = 60.0):
         """Initialize the KVKK API client."""
-        self.brave_api_token = os.getenv("BRAVE_API_TOKEN")
-        if not self.brave_api_token:
-            # Fallback to provided free token
-            self.brave_api_token = "BSAuaRKB-dvSDSQxIN0ft1p2k6N82Kq"
-            logger.info("Using fallback Brave API token (limited free token)")
+        self.brave_api_token = os.getenv("BRAVE_API_TOKEN", "").strip()
+        if self.brave_api_token:
+            logger.info("Using Brave API token from BRAVE_API_TOKEN environment variable (with keyless ddgs fallback)")
         else:
-            logger.info("Using Brave API token from environment variable")
-        
+            logger.info("BRAVE_API_TOKEN is not set; using keyless ddgs (yahoo/bing) search for kvkk.gov.tr")
+
         self.http_client = httpx.AsyncClient(
             headers={
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
@@ -54,7 +74,7 @@ class KvkkApiClient:
                 "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             },
             timeout=request_timeout,
-            verify=True,
+            verify=self._build_ssl_verify(),
             follow_redirects=True
         )
     
@@ -104,11 +124,94 @@ class KvkkApiClient:
         
         return metadata
     
+    def _sync_ddgs_search(self, keywords: str, search_query: str, max_fetch: int) -> List[Dict[str, Any]]:
+        """Run synchronous keyless ddgs search across Yahoo/Bing/DuckDuckGo backends."""
+        if _DDGS is None:
+            logger.warning("KvkkApiClient: ddgs package is not installed for keyless KVKK search.")
+            return []
+
+        queries = [search_query]
+        clean_kw = (keywords or "").strip()
+        if clean_kw:
+            queries.append(f"site:kvkk.gov.tr/Icerik {clean_kw}")
+        else:
+            queries.append("site:kvkk.gov.tr/Icerik karar özeti")
+
+        for q in queries:
+            for backend in self.DDGS_BACKENDS:
+                try:
+                    raw = list(_DDGS().text(q, backend=backend, max_results=max_fetch))
+                    filtered = [
+                        item for item in raw
+                        if "kvkk.gov.tr" in (item.get("href") or item.get("url") or "").lower()
+                    ]
+                    if filtered:
+                        logger.info(
+                            "KvkkApiClient: Keyless ddgs[%s] returned %d kvkk.gov.tr result(s).",
+                            backend,
+                            len(filtered),
+                        )
+                        return filtered
+                except Exception as e:
+                    logger.debug(f"KvkkApiClient: ddgs[{backend}] failed for '{q}': {e}")
+        return []
+
+    async def _search_kvkk_keyless(self, params: KvkkSearchRequest, search_query: str) -> KvkkSearchResult:
+        """Keyless KVKK decision discovery via ddgs (yahoo/bing/duckduckgo) without any API key."""
+        fetch_limit = max(params.page * params.pageSize + 5, 15)
+        raw_results = await asyncio.to_thread(
+            self._sync_ddgs_search, params.keywords, search_query, fetch_limit
+        )
+
+        decisions: List[KvkkDecisionSummary] = []
+        seen_urls: set[str] = set()
+        # Prefer /Icerik/ decision pages first while keeping valid kvkk.gov.tr links
+        raw_results.sort(
+            key=lambda item: (0 if "/icerik/" in (item.get("href") or item.get("url") or "").lower() else 1)
+        )
+
+        for item in raw_results:
+            url = (item.get("href") or item.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            title = (item.get("title") or "").strip()
+            description = (item.get("body") or item.get("description") or "").strip() or None
+            metadata = self._extract_decision_metadata_from_title(f"{title} {description or ''}")
+            decision_id = self._extract_decision_id_from_url(url)
+            try:
+                validated_url = HttpUrl(url)
+            except Exception:
+                continue
+            decisions.append(
+                KvkkDecisionSummary(
+                    title=title or decision_id or url,
+                    url=validated_url,
+                    description=description,
+                    decision_id=decision_id,
+                    publication_date=metadata.get("decision_date"),
+                    decision_number=metadata.get("decision_number"),
+                )
+            )
+
+        start = (params.page - 1) * params.pageSize
+        paged = decisions[start : start + params.pageSize]
+        return KvkkSearchResult(
+            decisions=paged,
+            total_results=len(decisions),
+            page=params.page,
+            pageSize=params.pageSize,
+            query=search_query,
+        )
+
     async def search_decisions(self, params: KvkkSearchRequest) -> KvkkSearchResult:
-        """Search for KVKK decisions using Brave API."""
+        """Search for KVKK decisions using Brave API (if token set) or keyless ddgs (yahoo/bing)."""
         
         search_query = self._construct_search_query(params.keywords)
         logger.info(f"KvkkApiClient: Searching with query: {search_query}")
+
+        if not self.brave_api_token:
+            return await self._search_kvkk_keyless(params, search_query)
         
         try:
             # Calculate offset for pagination
@@ -173,24 +276,9 @@ class KvkkApiClient:
                 query=search_query
             )
             
-        except httpx.RequestError as e:
-            logger.error(f"KvkkApiClient: HTTP request error during search: {e}")
-            return KvkkSearchResult(
-                decisions=[], 
-                total_results=0, 
-                page=params.page, 
-                pageSize=params.pageSize,
-                query=search_query
-            )
         except Exception as e:
-            logger.error(f"KvkkApiClient: Unexpected error during search: {e}")
-            return KvkkSearchResult(
-                decisions=[], 
-                total_results=0, 
-                page=params.page, 
-                pageSize=params.pageSize,
-                query=search_query
-            )
+            logger.warning(f"KvkkApiClient: Brave API search failed ({e}); falling back to keyless ddgs search.")
+            return await self._search_kvkk_keyless(params, search_query)
     
     def _extract_decision_content_from_html(self, html: str, url: str) -> Dict[str, Any]:
         """Extract decision content from KVKK decision page HTML."""

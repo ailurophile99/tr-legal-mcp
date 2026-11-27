@@ -23,3 +23,5 @@ data/
 # Kurulum yedekleri
 *.yargi-yedek
 *.yargi-tmp
+*.bak.*
+*.jurisatlas.tmp
